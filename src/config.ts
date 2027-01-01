@@ -29,10 +29,8 @@ export const config = {
   /** Default read interval; can be changed on the setup page (stored in the DB). */
   defaultIntervalMinutes: num('READ_INTERVAL_MINUTES', 20),
   scanSeconds: num('SCAN_SECONDS', 90),
-  connectTimeoutMs: num('CONNECT_TIMEOUT_MS', 15000),
-  gattTimeoutMs: num('GATT_TIMEOUT_MS', 10000),
-  pollAttempts: num('POLL_ATTEMPTS', 3),
-  batteryReadHours: num('BATTERY_READ_HOURS', 24),
+  /** e.g. "hci1"; empty for the first adapter. */
+  bluetoothAdapter: str('BLUETOOTH_ADAPTER'),
 
   // Open Plant Book
   plantbookApiKey: str('PLANTBOOK_API_KEY'),

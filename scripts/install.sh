@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Plant Monitor installer for Raspberry Pi OS.
 #
-# Sets up everything: system packages, Node.js, Bluetooth, permissions,
-# dependencies, build, .env, PM2 and start-at-boot. Safe to run again at any
+# Sets up everything: system packages, Node.js, Bluetooth, dependencies,
+# build, .env, PM2 and start-at-boot. Safe to run again at any
 # time, e.g. after `git pull` or a Node upgrade.
 #
 # Usage:  ./scripts/install.sh [--yes] [--skip-tests]
@@ -108,7 +108,7 @@ sudo -v
 # --- 1. system packages -----------------------------------------------------
 
 step "System packages (Bluetooth, build tools)"
-PKGS=(bluetooth bluez libbluetooth-dev libudev-dev build-essential python3 libcap2-bin rfkill curl ca-certificates)
+PKGS=(bluetooth bluez dbus build-essential python3 rfkill curl ca-certificates)
 missing=()
 for p in "${PKGS[@]}"; do dpkg -s "$p" >/dev/null 2>&1 || missing+=("$p"); done
 if ((${#missing[@]})); then
@@ -153,9 +153,12 @@ step "Bluetooth adapter"
 (sudo rfkill unblock bluetooth) >/dev/null 2>&1 || true
 (sudo systemctl enable --now bluetooth) >/dev/null 2>&1 || warn "could not start the bluetooth service"
 if [[ -e /sys/class/bluetooth/hci0 ]]; then
-  (sudo hciconfig hci0 up || true) >/dev/null 2>&1
   (timeout 10 bluetoothctl power on || true) >/dev/null 2>&1
-  ok "hci0 present and switched on"
+  if (timeout 10 bluetoothctl show || true) 2>/dev/null | grep -q 'Powered: yes'; then
+    ok "hci0 present and switched on"
+  else
+    warn "hci0 is present, but BlueZ says it is off. Check: bluetoothctl show"
+  fi
 else
   warn "No Bluetooth adapter (hci0) found. Is Bluetooth disabled in /boot/firmware/config.txt (dtoverlay=disable-bt)?"
 fi
@@ -179,19 +182,7 @@ if [[ $RUN_TESTS -eq 1 ]]; then
   ok "unit tests pass"
 fi
 
-# --- 5. Bluetooth permission for Node --------------------------------------
-
-step "Bluetooth permission for Node (raw HCI access without root)"
-NODE_BIN="$(readlink -f "$(command -v node)")"
-if getcap "$NODE_BIN" 2>/dev/null | grep -q cap_net_raw; then
-  ok "already set on $NODE_BIN"
-else
-  sudo setcap cap_net_raw,cap_net_admin+eip "$NODE_BIN"
-  getcap "$NODE_BIN" | grep -q cap_net_raw || die "setcap did not work on $NODE_BIN"
-  ok "granted cap_net_raw,cap_net_admin to $NODE_BIN"
-fi
-
-# --- 6. configuration (.env) -----------------------------------------------
+# --- 5. configuration (.env) -----------------------------------------------
 
 step "Configuration (.env)"
 if [[ ! -f .env ]]; then
@@ -256,7 +247,7 @@ fi
 # Validate the config the same way the app will, so typos show up now.
 node -e 'require("./dist/src/config")' || die ".env has an invalid value (see the error above)."
 
-# --- 7. PM2 ------------------------------------------------------------------
+# --- 6. PM2 ------------------------------------------------------------------
 
 step "Start with PM2 and enable start at boot"
 START_MS="$(date +%s%3N)"
@@ -277,7 +268,7 @@ else
   fi
 fi
 
-# --- 8. checks ---------------------------------------------------------------
+# --- 7. checks ---------------------------------------------------------------
 
 step "Checking that everything works"
 web_ok=0
@@ -300,7 +291,7 @@ for _ in $(seq 1 45); do
   sleep 1
 done
 case "$ble_state" in
-  ok) ok "collector is using the Bluetooth adapter" ;;
+  ok) ok "collector is running" ;;
   error*) warn "collector has a Bluetooth problem (${ble_state#error: }). See: pm2 logs plant-collector, README → Troubleshooting" ;;
   *) warn "collector has not reported yet, check: pm2 logs plant-collector" ;;
 esac
