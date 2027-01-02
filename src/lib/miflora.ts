@@ -1,4 +1,4 @@
-// Mi Flora protocol: MiBeacon advertisement parsing (passive) and GATT payloads (active).
+// Mi Flora / Flower Care protocol: parsing of MiBeacon broadcasts and of the battery/firmware value.
 
 export interface Measurement {
   temperature: number | null; // °C
@@ -15,22 +15,6 @@ export const XIAOMI_SERVICE_UUID = 'fe95';
 export const MIFLORA_PRODUCT_ID = 0x0098;
 export const MIFLORA_NAMES = ['flower care', 'flower mate'];
 export const MIFLORA_MAC_PREFIXES = ['C4:7C:8D'];
-
-// GATT handles (see README).
-export const HANDLE_MODE_CHANGE = 0x33;
-export const HANDLE_REALTIME_DATA = 0x35;
-export const HANDLE_FIRMWARE_BATTERY = 0x38;
-export const MODE_CHANGE_COMMAND = Buffer.from([0xa0, 0x1f]);
-
-// The same values by GATT UUID (data service 0x1204). Handle numbers can differ
-// between firmware versions; these UUIDs are the fallback when a handle read fails.
-export const DATA_SERVICE_UUID = '1204';
-export const CHAR_MODE_CHANGE = '1a00';
-export const CHAR_REALTIME_DATA = '1a01';
-export const CHAR_FIRMWARE_BATTERY = '1a02';
-
-/** The sensor's GATT layout differs from the known one: retrying will not help. */
-export class GattLayoutError extends Error {}
 
 export interface MiBeacon {
   productId: number;
@@ -97,19 +81,22 @@ export function parseMiBeacon(buf: Buffer): MiBeacon | null {
 function decodeObject(type: number, d: Buffer, out: PartialMeasurement): void {
   switch (type) {
     case 0x1004:
-      if (d.length >= 2) out.temperature = d.readInt16LE(0) / 10;
+      if (d.length >= 2) {
+        const t = d.readInt16LE(0) / 10;
+        if (t >= -40 && t <= 80) out.temperature = t;
+      }
       break;
     case 0x1007:
       if (d.length >= 3) out.lux = d[0] | (d[1] << 8) | (d[2] << 16);
       break;
     case 0x1008:
-      if (d.length >= 1) out.moisture = d[0];
+      if (d.length >= 1 && d[0] <= 100) out.moisture = d[0];
       break;
     case 0x1009:
       if (d.length >= 2) out.conductivity = d.readUInt16LE(0);
       break;
     case 0x100a:
-      if (d.length >= 1) out.battery = d[0];
+      if (d.length >= 1 && d[0] <= 100) out.battery = d[0];
       break;
   }
 }
@@ -130,34 +117,17 @@ export function isMiFlora(adv: AdvertisementLike): boolean {
   return MIFLORA_MAC_PREFIXES.some((p) => mac.startsWith(p));
 }
 
-/** Handle 0x38: byte 0 = battery %, bytes 2.. = ASCII firmware version, e.g. "3.2.1". */
-export function parseFirmwareBattery(buf: Buffer): { battery: number; firmware: string } {
-  if (buf.length < 3) throw new Error(`firmware/battery payload too short (${buf.length} bytes)`);
+/** Characteristic with battery and firmware version, read over a connection. */
+export const CHAR_FIRMWARE_BATTERY = '00001a02-0000-1000-8000-00805f9b34fb';
+
+/** Byte 0 = battery %, bytes 2.. = ASCII firmware version, e.g. "3.2.1". */
+export function parseFirmwareBattery(buf: Buffer): { battery: number; firmware: string | null } {
+  if (buf.length < 3) throw new Error(`battery/firmware value too short (${buf.length} bytes)`);
+  if (buf[0] > 100) throw new Error(`impossible battery level ${buf[0]} %`);
   const firmware = buf
     .subarray(2)
     .toString('ascii')
     .replace(/[^\x20-\x7e]/g, '')
     .trim();
-  return { battery: buf[0], firmware };
-}
-
-/**
- * Handle 0x35 (after mode change): temperature int16 LE /10, 1 unknown byte,
- * light uint32 LE, moisture uint8, conductivity uint16 LE.
- */
-export function parseRealtimeData(buf: Buffer): Measurement {
-  if (buf.length < 10) throw new Error(`realtime payload too short (${buf.length} bytes)`);
-  if (buf.subarray(0, 6).equals(Buffer.from([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]))) {
-    throw new Error('sensor returned placeholder data: mode change was not applied');
-  }
-  const m: Measurement = {
-    temperature: buf.readInt16LE(0) / 10,
-    lux: buf.readUInt32LE(3),
-    moisture: buf[7],
-    conductivity: buf.readUInt16LE(8),
-  };
-  if (m.moisture! > 100 || m.temperature! < -40 || m.temperature! > 80) {
-    throw new Error(`implausible reading: ${JSON.stringify(m)}`);
-  }
-  return m;
+  return { battery: buf[0], firmware: firmware || null };
 }

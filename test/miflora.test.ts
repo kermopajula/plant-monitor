@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { isMiFlora, normalizeMac, parseFirmwareBattery, parseMiBeacon, parseRealtimeData } from '../src/lib/miflora';
+import { isMiFlora, normalizeMac, parseFirmwareBattery, parseMiBeacon } from '../src/lib/miflora';
+import { LIGHT_370, MOISTURE_22, SENSOR } from './fixtures';
 import { rangesFromPlantbook } from '../src/lib/plantbook';
 
 /** MiBeacon frame as sent by Mi Flora: frame control 0x2071, product 0x0098, MAC, capability, one object. */
@@ -10,6 +11,20 @@ function beacon(type: number, data: number[]): Buffer {
 }
 
 describe('parseMiBeacon', () => {
+  it('decodes broadcasts of a real sensor (address replaced)', () => {
+    const moisture = parseMiBeacon(Buffer.from(MOISTURE_22, 'hex'))!;
+    assert.equal(moisture.mac, SENSOR);
+    assert.equal(moisture.productId, 0x0098);
+    assert.equal(moisture.frameCounter, 0xb9);
+    assert.deepEqual(moisture.values, { moisture: 22 });
+    const light = parseMiBeacon(Buffer.from(LIGHT_370, 'hex'))!;
+    assert.equal(light.frameCounter, 0xc0);
+    assert.deepEqual(light.values, { lux: 370 });
+  });
+  it('ignores impossible values', () => {
+    assert.deepEqual(parseMiBeacon(beacon(0x1008, [101]))!.values, {});
+    assert.deepEqual(parseMiBeacon(beacon(0x1004, [0xff, 0x7f]))!.values, {});
+  });
   it('reads the header and MAC', () => {
     const b = parseMiBeacon(beacon(0x1008, [42]))!;
     assert.equal(b.productId, 0x0098);
@@ -54,23 +69,13 @@ describe('isMiFlora', () => {
   });
 });
 
-describe('GATT payloads', () => {
-  it('parses battery and firmware from handle 0x38', () => {
-    const buf = Buffer.concat([Buffer.from([0x63, 0x15]), Buffer.from('3.2.1', 'ascii')]);
-    assert.deepEqual(parseFirmwareBattery(buf), { battery: 99, firmware: '3.2.1' });
+describe('parseFirmwareBattery', () => {
+  it('reads battery and firmware', () => {
+    assert.deepEqual(parseFirmwareBattery(Buffer.from('6315332e322e31', 'hex')), { battery: 99, firmware: '3.2.1' });
   });
-  it('parses realtime data from handle 0x35', () => {
-    // 22.5 °C, lux 1500, moisture 33, conductivity 420
-    const buf = Buffer.from([0xe1, 0x00, 0x00, 0xdc, 0x05, 0x00, 0x00, 0x21, 0xa4, 0x01, 0x02, 0x3c, 0, 0, 0, 0]);
-    assert.deepEqual(parseRealtimeData(buf), { temperature: 22.5, lux: 1500, moisture: 33, conductivity: 420 });
-  });
-  it('rejects placeholder data returned without the mode change', () => {
-    const buf = Buffer.from([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x99, 0x88, 0x77, 0x66, 0, 0, 0, 0, 0, 0]);
-    assert.throws(() => parseRealtimeData(buf), /mode change/);
-  });
-  it('rejects implausible readings', () => {
-    const buf = Buffer.from([0xe1, 0x00, 0x00, 0xdc, 0x05, 0x00, 0x00, 0xff, 0xa4, 0x01]);
-    assert.throws(() => parseRealtimeData(buf), /implausible/);
+  it('rejects damaged values', () => {
+    assert.throws(() => parseFirmwareBattery(Buffer.alloc(0)), /too short/);
+    assert.throws(() => parseFirmwareBattery(Buffer.from('ff15332e322e31', 'hex')), /impossible/);
   });
 });
 

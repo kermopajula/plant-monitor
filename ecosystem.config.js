@@ -3,7 +3,7 @@
 module.exports = {
   apps: [
     {
-      // Owns the Bluetooth adapter. Exits on BLE trouble so PM2 restarts it cleanly.
+      // Listens for sensor broadcasts through BlueZ, sharing the adapter with other programs.
       name: 'plant-collector',
       script: 'dist/src/collector/index.js',
       cwd: __dirname,
