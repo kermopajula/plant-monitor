@@ -1,16 +1,23 @@
 // Receives Bluetooth broadcasts through BlueZ (bluetoothd) on the system D-Bus.
 //
+// It can also connect to a sensor to read one value (battery).
+//
 // BlueZ shares one adapter between programs. Controlling the adapter directly,
 // as noble does, disturbs every other program that uses it (e.g. Homebridge).
 
 import { EventEmitter } from 'node:events';
 import { systemBus, type MessageBus } from '@homebridge/dbus-native';
 import { normalizeMac } from '../lib/miflora';
+import { sleep } from '../lib/retry';
 
 const SIGNAL = 4;
 const CALL_TIMEOUT_MS = 10_000;
+const CONNECT_TIMEOUT_MS = 25_000;
+const RESOLVE_TIMEOUT_MS = 15_000;
 const ADAPTER = 'org.bluez.Adapter1';
 const DEVICE = 'org.bluez.Device1';
+const GATT_SERVICE = 'org.bluez.GattService1';
+const GATT_CHARACTERISTIC = 'org.bluez.GattCharacteristic1';
 const PROPERTIES = 'org.freedesktop.DBus.Properties';
 const OBJECT_MANAGER = 'org.freedesktop.DBus.ObjectManager';
 const MIBEACON_UUID = '0000fe95-0000-1000-8000-00805f9b34fb';
@@ -108,6 +115,62 @@ export class BlueZ extends EventEmitter<BlueZEvents> {
     await this.adapterCall('StopDiscovery');
   }
 
+  /**
+   * Connects to a sensor that was heard recently and reads one characteristic.
+   * Always disconnects afterwards: a connected sensor does not broadcast.
+   */
+  async readCharacteristic(mac: string, uuid: string): Promise<Buffer> {
+    const path = this.devicePath(mac);
+    const before = await this.deviceProps(path);
+    try {
+      // While this waits for the sensor, the adapter may hear no broadcasts.
+      await this.call('org.bluez', path, DEVICE, 'Connect', undefined, undefined, CONNECT_TIMEOUT_MS);
+      const deadline = Date.now() + RESOLVE_TIMEOUT_MS;
+      for (;;) {
+        const device = await this.deviceProps(path);
+        if (lookup(device, 'ServicesResolved') === true) break;
+        if (lookup(device, 'Connected') !== true) throw new Error('the sensor ended the connection');
+        if (Date.now() > deadline) throw new Error('the sensor did not list its services in time');
+        await sleep(200);
+      }
+      const objects = ((await this.call('org.bluez', '/', OBJECT_MANAGER, 'GetManagedObjects')) as [string, Interfaces][]).filter(
+        ([p]) => p.startsWith(`${path}/`),
+      );
+      const uuidOf = (interfaces: Interfaces, name: string) => lookup(propsOf(interfaces, name) ?? [], 'UUID') as string | undefined;
+      const characteristic = objects.find(([, i]) => uuidOf(i, GATT_CHARACTERISTIC)?.toLowerCase() === uuid);
+      if (!characteristic) {
+        const services = objects.map(([, i]) => uuidOf(i, GATT_SERVICE)).filter(Boolean);
+        throw new Error(`the sensor has no characteristic ${uuid.slice(4, 8)}; its services: ${services.join(', ') || 'none'}`);
+      }
+      return Buffer.from((await this.call('org.bluez', characteristic[0], GATT_CHARACTERISTIC, 'ReadValue', 'a{sv}', [[]])) as Uint8Array);
+    } finally {
+      const keep = lookup(before, 'Paired') === true || lookup(before, 'Trusted') === true;
+      await this.release(mac, keep).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Ends a connection, also one that is still being made. Unless `keep` is set,
+   * BlueZ also forgets the sensor; otherwise it would remember it for good and
+   * could connect to it again. The next broadcast makes it known again.
+   */
+  async release(mac: string, keep = false): Promise<void> {
+    const path = this.devicePath(mac);
+    try {
+      await this.call('org.bluez', path, DEVICE, 'Disconnect');
+    } finally {
+      if (!keep) await this.adapterCall('RemoveDevice', 'o', [path]);
+    }
+  }
+
+  private devicePath(mac: string): string {
+    return `${this.adapter}/dev_${mac.replaceAll(':', '_')}`;
+  }
+
+  private async deviceProps(path: string): Promise<Dict> {
+    return (await this.call('org.bluez', path, PROPERTIES, 'GetAll', 's', [DEVICE])) as Dict;
+  }
+
   /** BlueZ also ends our discovery by itself when the connection closes. */
   close(): void {
     this.closed = true;
@@ -173,7 +236,7 @@ export class BlueZ extends EventEmitter<BlueZEvents> {
     return this.call('org.bluez', this.adapter!, ADAPTER, member, signature, body);
   }
 
-  private call(destination: string, path: string, iface: string, member: string, signature?: string, body?: unknown[]): Promise<unknown> {
+  private call(destination: string, path: string, iface: string, member: string, signature?: string, body?: unknown[], timeoutMs = CALL_TIMEOUT_MS): Promise<unknown> {
     return new Promise((resolve, reject) => {
       const finish = (err: Error | null, value?: unknown) => {
         clearTimeout(timer);
@@ -182,7 +245,7 @@ export class BlueZ extends EventEmitter<BlueZEvents> {
         else resolve(value);
       };
       // A call that is in flight when the bus goes away never gets an answer.
-      const timer = setTimeout(() => finish(new Error(`${member} got no answer`)), CALL_TIMEOUT_MS);
+      const timer = setTimeout(() => finish(new Error(`${member} got no answer`)), timeoutMs);
       const onClosed = (reason: string) => finish(new Error(reason));
       this.once('closed', onClosed);
       if (this.closed) return finish(new Error('the connection to BlueZ is closed'));

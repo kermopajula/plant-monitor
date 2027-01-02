@@ -4,9 +4,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import { runCycle, type Scanner } from '../src/collector/cycle';
+import { nextBatteryRead, runCycle, type Scanner } from '../src/collector/cycle';
 import type { Advert } from '../src/collector/scanner';
 import { SETTINGS, Store } from '../src/db';
+import { CHAR_FIRMWARE_BATTERY } from '../src/lib/miflora';
 import { sleep } from '../src/lib/retry';
 import { frame, LIGHT_370, MOISTURE_22, SENSOR } from './fixtures';
 import { MockBlueZ, startBus } from './mock-bluez';
@@ -89,6 +90,49 @@ describe('runCycle', () => {
   });
 });
 
+describe('battery read in a cycle', () => {
+  const H = 3600_000;
+  const info = { battery: 87, firmware: '3.3.5' };
+
+  it('reads each sensor once per period, one sensor per cycle', async () => {
+    const other = '5C:85:7E:00:00:02';
+    const s = store([SENSOR, other]);
+    const reads: string[] = [];
+    const battery = { everyMs: 24 * H, read: async (mac: string) => (reads.push(mac), info) };
+    const both = fakeScanner([advert({ moisture: 5 }), advert({ moisture: 6 }, other)]);
+    for (let i = 0; i < 4; i++) await runCycle(s, both, 10, battery);
+    assert.deepEqual(reads.sort(), [other, SENSOR].sort());
+    const row = s.getSensor(SENSOR)!;
+    assert.deepEqual([row.battery, row.firmware], [87, '3.3.5']);
+  });
+
+  it('does not try again until the next period when it fails, and keeps readings and the old level', async () => {
+    const s = store();
+    s.setDeviceInfo(SENSOR, { battery: 80, firmware: '3.3.5' }, 1000);
+    let tries = 0;
+    const battery = { everyMs: 24 * H, read: async () => (tries++, Promise.reject(new Error('no answer'))) };
+    for (let i = 0; i < 3; i++) await runCycle(s, fakeScanner([advert({ moisture: 5 })]), 10, battery);
+    const row = s.getSensor(SENSOR)!;
+    assert.equal(tries, 1);
+    assert.equal(rows(s).length, 3);
+    assert.deepEqual([row.battery, row.battery_at], [80, 1000]);
+    assert.equal(row.last_error, 'Battery/firmware read failed: no answer');
+    assert.equal(nextBatteryRead([row], row.info_attempt_at! + 24 * H, 24 * H)?.mac, SENSOR, 'due again after a day');
+    s.markInfoAttempt(SENSOR, 0);
+    await runCycle(s, fakeScanner([advert({ moisture: 5 })]), 10, { ...battery, read: async () => info });
+    assert.equal(s.getSensor(SENSOR)!.last_error, null);
+  });
+
+  it('does not connect to sensors that were not heard, or that broadcast their battery', async () => {
+    const s = store();
+    const battery = { everyMs: 24 * H, read: async () => assert.fail('connected') };
+    await runCycle(s, fakeScanner([]), 10, battery);
+    s.setDeviceInfo(SENSOR, { firmware: '3.1.8' }, 1000);
+    await runCycle(s, fakeScanner([advert({ battery: 70, moisture: 5 })]), 10, battery);
+    assert.equal(s.getSensor(SENSOR)!.info_attempt_at, null);
+  });
+});
+
 describe('collector process', () => {
   it('stores readings from a simulated BlueZ', { timeout: 60_000 }, async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'plant-db-'));
@@ -98,6 +142,8 @@ describe('collector process', () => {
     s.updateSensor(SENSOR, { adopted: 1, name: 'Basil' });
     const bus = await startBus();
     const bluez = await MockBlueZ.start(bus.address);
+    bluez.characteristics = { [CHAR_FIRMWARE_BATTERY]: Buffer.from('5715332e332e35', 'hex') };
+    bluez.connectable(SENSOR);
     bluez.onStart = () => {
       bluez.changed(SENSOR, { rssi: -71, frame: MOISTURE_22 });
       bluez.changed(SENSOR, { frame: LIGHT_370 });
@@ -122,6 +168,9 @@ describe('collector process', () => {
     assert.equal(state().state, 'idle', output);
     assert.deepEqual(rows(s), [{ mac: SENSOR, temperature: 21.4, moisture: 22, conductivity: 431, lux: 370, source: 'passive' }]);
     assert.equal(s.getSensor(SENSOR)!.rssi, -71);
+    assert.equal(s.getSensor(SENSOR)!.battery, 87);
+    assert.equal(s.getSensor(SENSOR)!.firmware, '3.3.5');
+    assert.ok(bluez.calls.indexOf('Connect') > bluez.calls.indexOf('StopDiscovery'), 'connects after listening');
     assert.equal(bluez.count('StopDiscovery'), 1, 'not listening between cycles');
 
     const exit = new Promise((r) => child.once('exit', r));

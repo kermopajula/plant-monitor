@@ -31,6 +31,8 @@ export const config = {
   scanSeconds: num('SCAN_SECONDS', 90),
   /** e.g. "hci1"; empty for the first adapter. */
   bluetoothAdapter: str('BLUETOOTH_ADAPTER'),
+  /** How often to connect to a sensor for battery/firmware; 0 = never. */
+  batteryReadHours: num('BATTERY_READ_HOURS', 24),
 
   // Open Plant Book
   plantbookApiKey: str('PLANTBOOK_API_KEY'),

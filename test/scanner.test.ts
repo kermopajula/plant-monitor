@@ -102,7 +102,7 @@ describe('FloraScanner', () => {
   it('recovers when BlueZ restarts during a window, keeping what it heard', async () => {
     bluez.onStart = () => bluez.changed(SENSOR, { frame: MOISTURE_22 });
     const scan = collect(new FloraScanner({ retryMs: 30 }), 10_000, (v) => v[SENSOR]?.lux != null);
-    while (!bluez.count('StartDiscovery')) await sleep(5);
+    for (let i = 0; i < 400 && !bluez.count('StartDiscovery'); i++) await sleep(5);
     await sleep(50);
     bluez.stop();
     await sleep(100);
@@ -115,7 +115,7 @@ describe('FloraScanner', () => {
 
   it('recovers when the adapter is switched off and on', async () => {
     const scan = collect(new FloraScanner({ retryMs: 30 }), 10_000, (v) => v[SENSOR] != null);
-    while (!bluez.count('StartDiscovery')) await sleep(5);
+    for (let i = 0; i < 400 && !bluez.count('StartDiscovery'); i++) await sleep(5);
     bluez.powerOff();
     await sleep(150);
     assert.match(warnings[0], /switched off/);

@@ -61,6 +61,12 @@ export class MockBlueZ {
   onStart: () => void = () => undefined;
   /** What BlueZ still knows from earlier scans. */
   cached: Record<string, MockDevice> = {};
+  /** What a connected sensor offers: characteristic UUID -> value. */
+  characteristics: Record<string, Buffer> = {};
+  /** 'never' does not answer, 'drop' ends the connection right away. */
+  connectMode: 'ok' | 'fail' | 'never' | 'drop' = 'ok';
+  connected: string | null = null;
+  private pendingConnect: ((err: Error) => void) | null = null;
   private bus: any;
 
   static async start(address: string, adapters = ['hci0']): Promise<MockBlueZ> {
@@ -78,6 +84,7 @@ export class MockBlueZ {
     handle('/', 'org.freedesktop.DBus.ObjectManager', 'GetManagedObjects', 'a{oa{sa{sv}}}', () => [
       ['/org/bluez', [['org.bluez.AgentManager1', []]]],
       ...Object.entries(mock.cached).map(([mac, d]) => [devicePath(mac), [[DEVICE, deviceProps(d)]]]),
+      ...mock.gattObjects(),
       ...adapters.map((a) => [`/org/bluez/${a}`, [[ADAPTER, [['Powered', ['b', mock.powered]]]]]]),
     ]);
     for (const a of adapters) {
@@ -91,11 +98,59 @@ export class MockBlueZ {
         setTimeout(() => mock.onStart(), 5);
       });
       handle(path, ADAPTER, 'StopDiscovery', '', () => undefined);
+      handle(path, ADAPTER, 'RemoveDevice', '', () => undefined);
     }
     await new Promise<void>((resolve, reject) =>
       mock.bus.invokeDbus({ member: 'RequestName', signature: 'su', body: ['org.bluez', 0] }, (err: unknown) => (err ? reject(err) : resolve())),
     );
     return mock;
+  }
+
+  /** Makes a sensor connectable. */
+  connectable(mac: string, { paired = false } = {}) {
+    const path = devicePath(mac);
+    const mock = this;
+    const device = {
+      Paired: paired,
+      get Connected() {
+        return mock.connected === path;
+      },
+      get ServicesResolved() {
+        return mock.connected === path;
+      },
+      Connect() {
+        mock.calls.push('Connect');
+        if (mock.connectMode === 'fail') throw Object.assign(new Error('le-connection-abort-by-local'), { dbusName: 'org.bluez.Error.Failed' });
+        if (mock.connectMode === 'never') return new Promise((_, reject) => (mock.pendingConnect = reject));
+        if (mock.connectMode === 'ok') mock.connected = path;
+        return undefined;
+      },
+      Disconnect() {
+        mock.calls.push('Disconnect');
+        mock.connected = null;
+        mock.pendingConnect?.(Object.assign(new Error('canceled'), { dbusName: 'org.bluez.Error.Failed' }));
+      },
+    };
+    this.bus.exportInterface(device, path, {
+      name: DEVICE,
+      methods: { Connect: ['', ''], Disconnect: ['', ''] },
+      properties: { Paired: 'b', Connected: 'b', ServicesResolved: 'b' },
+    });
+    Object.keys(this.characteristics).forEach((uuid, i) =>
+      this.bus.setMethodCallHandler(`${path}/service0031/char003${i}`, 'org.bluez.GattCharacteristic1', 'ReadValue', [
+        () => (this.calls.push('ReadValue'), this.characteristics[uuid]),
+        'ay',
+      ]),
+    );
+  }
+
+  private gattObjects() {
+    if (!this.connected) return [];
+    const service = `${this.connected}/service0031`;
+    return [
+      [service, [['org.bluez.GattService1', [['UUID', ['s', '00001204-0000-1000-8000-00805f9b34fb']]]]]],
+      ...Object.keys(this.characteristics).map((uuid, i) => [`${service}/char003${i}`, [['org.bluez.GattCharacteristic1', [['UUID', ['s', uuid]]]]]]),
+    ];
   }
 
   count(member: string) {

@@ -3,6 +3,9 @@
 import type { SensorRow, Store } from '../db';
 import { createLogger } from '../lib/log';
 import { METRIC_KEYS, type PartialMeasurement } from '../lib/miflora';
+import { errorMessage } from '../lib/retry';
+import { INFO_ERROR_PREFIX, isInfoError } from '../lib/sensor-error';
+import type { DeviceInfo } from './battery';
 import type { Advert } from './scanner';
 
 const log = createLogger('collector');
@@ -10,6 +13,11 @@ const log = createLogger('collector');
 /** The part of FloraScanner that a cycle needs. */
 export interface Scanner {
   scan(durationMs: number, onAdvert: (a: Advert) => boolean): Promise<void>;
+}
+
+export interface BatteryOptions {
+  read(mac: string): Promise<DeviceInfo>;
+  everyMs: number;
 }
 
 interface Heard {
@@ -23,7 +31,7 @@ const hasAnyValue = (v: PartialMeasurement) => METRIC_KEYS.some((k) => v[k] != n
 const label = (s: SensorRow) => (s.name ? `${s.name} (${s.mac})` : s.mac);
 
 /** Returns the summary shown on the setup page. Throws if Bluetooth does not work. */
-export async function runCycle(store: Store, scanner: Scanner, scanMs: number): Promise<Record<string, unknown>> {
+export async function runCycle(store: Store, scanner: Scanner, scanMs: number, battery?: BatteryOptions): Promise<Record<string, unknown>> {
   const started = Date.now();
   const adopted = store.listSensors(true);
   const heard = new Map<string, Heard>();
@@ -50,8 +58,8 @@ export async function runCycle(store: Store, scanner: Scanner, scanMs: number): 
     if (!known) log.info(`discovered new Flower Care sensor ${mac} (rssi ${h.rssi ?? 'unknown'})`);
   }
 
-  // `active` is always 0 now; the setup page still shows it.
-  const summary = { passive: 0, active: 0, missing: 0, failed: 0 };
+  // `active` (readings over a connection) is always 0 now; the setup page still shows it.
+  const summary = { passive: 0, active: 0, deviceInfo: 0, missing: 0, failed: 0 };
   for (const s of adopted) {
     const h = heard.get(s.mac);
     if (!h) {
@@ -67,7 +75,8 @@ export async function runCycle(store: Store, scanner: Scanner, scanMs: number): 
       store.insertReading(s.mac, now, h.values, 'passive');
       store.setMode(s.mac, 'passive');
       summary.passive++;
-      if (s.last_error) store.setError(s.mac, null, now);
+      // A battery error stays (shown low-key) until that read works.
+      if (s.last_error && !isInfoError(s.last_error)) store.setError(s.mac, null, now);
     } else if (!scanError) {
       summary.failed++;
       log.warn(`${label(s)}: heard, but without new readings`);
@@ -76,7 +85,41 @@ export async function runCycle(store: Store, scanner: Scanner, scanMs: number): 
   }
   if (scanError) throw scanError;
 
+  if (battery) {
+    const due = nextBatteryRead(store.listSensors(true).filter((s) => heard.has(s.mac)), Date.now(), battery.everyMs);
+    if (due) summary.deviceInfo = (await readBattery(store, due, battery.read)) ? 1 : 0;
+  }
+
   const result = { ...summary, heard: heard.size, adopted: adopted.length, durationMs: Date.now() - started };
   log.info(`cycle done: ${JSON.stringify(result)}`);
   return result;
+}
+
+/**
+ * The sensor to connect to in this cycle, if any. Connecting can keep other
+ * programs from hearing broadcasts for a moment, so it is one sensor per cycle,
+ * and each sensor gets one attempt per `everyMs`, whether it works or not.
+ */
+export function nextBatteryRead(sensors: SensorRow[], now: number, everyMs: number): SensorRow | undefined {
+  const old = (at: number | null) => at == null || now - at >= everyMs;
+  return sensors
+    .filter((s) => (old(s.battery_at) || !s.firmware) && old(s.info_attempt_at))
+    .sort((a, b) => (a.info_attempt_at ?? 0) - (b.info_attempt_at ?? 0))[0];
+}
+
+async function readBattery(store: Store, s: SensorRow, read: BatteryOptions['read']): Promise<boolean> {
+  store.markInfoAttempt(s.mac, Date.now());
+  try {
+    const info = await read(s.mac);
+    store.setDeviceInfo(s.mac, info, Date.now());
+    if (isInfoError(s.last_error)) store.setError(s.mac, null, Date.now());
+    log.info(`${label(s)}: battery ${info.battery} %, firmware ${info.firmware ?? 'unknown'}`);
+    return true;
+  } catch (err) {
+    const msg = `${INFO_ERROR_PREFIX}: ${errorMessage(err)}`;
+    log.warn(`${label(s)}: ${msg}`);
+    // Keep a more important problem visible.
+    if (!s.last_error || isInfoError(s.last_error)) store.setError(s.mac, msg, Date.now());
+    return false;
+  }
 }

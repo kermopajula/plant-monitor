@@ -1,4 +1,4 @@
-// Mi Flora / Flower Care protocol: parsing of MiBeacon broadcasts.
+// Mi Flora / Flower Care protocol: parsing of MiBeacon broadcasts and of the battery/firmware value.
 
 export interface Measurement {
   temperature: number | null; // °C
@@ -115,4 +115,19 @@ export function isMiFlora(adv: AdvertisementLike): boolean {
   if (sd && sd.data.length >= 4 && sd.data.readUInt16LE(2) === MIFLORA_PRODUCT_ID) return true;
   const mac = adv.address ? normalizeMac(adv.address) : '';
   return MIFLORA_MAC_PREFIXES.some((p) => mac.startsWith(p));
+}
+
+/** Characteristic with battery and firmware version, read over a connection. */
+export const CHAR_FIRMWARE_BATTERY = '00001a02-0000-1000-8000-00805f9b34fb';
+
+/** Byte 0 = battery %, bytes 2.. = ASCII firmware version, e.g. "3.2.1". */
+export function parseFirmwareBattery(buf: Buffer): { battery: number; firmware: string | null } {
+  if (buf.length < 3) throw new Error(`battery/firmware value too short (${buf.length} bytes)`);
+  if (buf[0] > 100) throw new Error(`impossible battery level ${buf[0]} %`);
+  const firmware = buf
+    .subarray(2)
+    .toString('ascii')
+    .replace(/[^\x20-\x7e]/g, '')
+    .trim();
+  return { battery: buf[0], firmware: firmware || null };
 }

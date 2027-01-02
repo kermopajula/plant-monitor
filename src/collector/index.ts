@@ -1,5 +1,5 @@
 // Collector process: listens for Flower Care broadcasts on an interval and stores
-// the readings. It never connects to a sensor.
+// the readings. About once a day it connects to each sensor for its battery level.
 //
 // Sensors with firmware 3.x broadcast one value at a time, so each cycle listens
 // for SCAN_SECONDS, or until every added sensor has reported all four values.
@@ -10,12 +10,18 @@ import { SETTINGS, Store } from '../db';
 import { createLogger } from '../lib/log';
 import { errorMessage, sleep } from '../lib/retry';
 import { intervalMinutes } from '../plants';
+import { BatteryReader } from './battery';
 import { runCycle } from './cycle';
 import { FloraScanner } from './scanner';
 
 const log = createLogger('collector');
 const store = new Store(config.dbPath);
 const scanner = new FloraScanner({ adapter: config.bluetoothAdapter });
+const batteryReader = new BatteryReader(config.bluetoothAdapter);
+const battery =
+  config.batteryReadHours > 0
+    ? { read: (mac: string) => batteryReader.read(mac), everyMs: config.batteryReadHours * 3600_000 }
+    : undefined;
 
 /** Last resort: if a cycle takes longer than this, something hangs: exit and let PM2 restart us. */
 const CYCLE_WATCHDOG_MS = 15 * 60_000;
@@ -41,7 +47,7 @@ async function main() {
       process.exit(1);
     }, Math.max(CYCLE_WATCHDOG_MS, config.scanSeconds * 3000));
     try {
-      const result = await runCycle(store, scanner, config.scanSeconds * 1000);
+      const result = await runCycle(store, scanner, config.scanSeconds * 1000, battery);
       setStatus({ state: 'idle', lastCycleAt: cycleStart, lastCycle: result });
     } catch (err) {
       log.error(`cycle failed: ${errorMessage(err)}`);
@@ -69,8 +75,11 @@ async function main() {
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => {
     log.info(`${sig} received, shutting down`);
-    store.close();
-    process.exit(0);
+    // PM2 waits 5 s before it kills the process.
+    void Promise.race([batteryReader.cancel(), sleep(3000)]).then(() => {
+      store.close();
+      process.exit(0);
+    });
   });
 }
 

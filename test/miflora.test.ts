@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { isMiFlora, normalizeMac, parseMiBeacon } from '../src/lib/miflora';
+import { isMiFlora, normalizeMac, parseFirmwareBattery, parseMiBeacon } from '../src/lib/miflora';
 import { LIGHT_370, MOISTURE_22, SENSOR } from './fixtures';
 import { rangesFromPlantbook } from '../src/lib/plantbook';
 
@@ -66,6 +66,16 @@ describe('isMiFlora', () => {
   it('normalizes MAC formats', () => {
     assert.equal(normalizeMac('c47c8daabbcc'), 'C4:7C:8D:AA:BB:CC');
     assert.equal(normalizeMac('c4:7c:8d:aa:bb:cc'), 'C4:7C:8D:AA:BB:CC');
+  });
+});
+
+describe('parseFirmwareBattery', () => {
+  it('reads battery and firmware', () => {
+    assert.deepEqual(parseFirmwareBattery(Buffer.from('6315332e322e31', 'hex')), { battery: 99, firmware: '3.2.1' });
+  });
+  it('rejects damaged values', () => {
+    assert.throws(() => parseFirmwareBattery(Buffer.alloc(0)), /too short/);
+    assert.throws(() => parseFirmwareBattery(Buffer.from('ff15332e322e31', 'hex')), /impossible/);
   });
 });
 

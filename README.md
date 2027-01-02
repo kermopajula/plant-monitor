@@ -4,7 +4,8 @@ A self-hosted monitor for Xiaomi **Mi Flora (HHCCJCY01)** plant sensors, running
 built-in Bluetooth. No Home Assistant, no cloud. It has two parts:
 
 - **Collector**: finds the sensors and listens to the moisture, fertility (conductivity), light and temperature
-  they broadcast, on an interval (20 minutes by default). It never connects to them.
+  they broadcast, on an interval (20 minutes by default). About once a day it connects to each sensor to read its
+  battery level.
 - **Dashboard**: a phone-friendly web page with one card per plant. Each card shows current values against the
   plant's ideal ranges, a status, battery, firmware and 7/30-day charts. There are also setup pages and optional
   alerts.
@@ -124,6 +125,7 @@ Both processes read `.env` from the project directory. Every setting is document
 | `PORT` / `HOST` | `3000` / `0.0.0.0` | Where the dashboard listens |
 | `READ_INTERVAL_MINUTES` | `20` | Default interval (can be changed on the setup page) |
 | `SCAN_SECONDS` | `90` | How long each scan listens for advertisements |
+| `BATTERY_READ_HOURS` | `24` | How often to connect to each sensor for battery/firmware; `0` = never |
 | `BLUETOOTH_ADAPTER` | first one | Adapter to use, e.g. `hci1` |
 | `NTFY_URL`, `WEBHOOK_URL`, `RESEND_*` | – | Alert channels (optional); email is a daily digest |
 | `ALERT_AFTER_MINUTES` | `120` | How long a value must stay out of range before an alert |
@@ -192,9 +194,8 @@ browser.
 
 ## Sensor firmware
 
-The dashboard and the setup page show the firmware version and battery level if they are known. The collector does
-not connect to sensors, so it does not refresh the firmware version, and it refreshes the battery level only for
-sensors that broadcast it. Values read by earlier versions are kept.
+The firmware version is read from each sensor together with the battery level, and shown on its card and on the setup
+page.
 
 **Firmware 2.x (or older)** is not supported by the collector any more, because it does not broadcast readings. Update
 the sensor to 3.x, which does.
@@ -216,9 +217,9 @@ Firmware differences that matter here:
 
 | Firmware | Readings | Battery |
 |---|---|---|
-| 2.x and older | Not broadcast | Not broadcast |
+| 2.x and older | Not broadcast (not supported) | Read over a connection |
 | 3.0 – 3.2.0 | Broadcast | Broadcast |
-| 3.2.1 + | Broadcast | **Not** broadcast |
+| 3.2.1 + | Broadcast | **Not** broadcast: read over a connection about once a day |
 
 ## How readings are collected
 
@@ -233,6 +234,13 @@ Each cycle (every `interval` minutes):
 
 Each broadcast has a counter. A broadcast that was already heard in the previous scan, or that BlueZ still remembered
 from before this one, is not stored again as a new reading.
+
+**Battery and firmware.** After a scan, the collector asks BlueZ to connect to a sensor whose battery level is older than
+`BATTERY_READ_HOURS` (or whose firmware is unknown), reads characteristic `1a02`, and disconnects. It does this for one
+sensor per cycle, and tries each sensor once per `BATTERY_READ_HOURS`, whether that works or not. Connecting can keep
+other programs on the same adapter from hearing broadcasts for a moment: usually seconds, up to about 30 s when the sensor
+does not answer. Set `BATTERY_READ_HOURS=0` to never connect. BlueZ would remember a sensor for good after a connection,
+so the collector removes it again, unless you paired or trusted it yourself.
 
 If Bluetooth fails during a scan, the collector reconnects to BlueZ and listens for the rest of the time. If it stays
 broken, the setup page shows the reason and the collector tries again every minute or two.
@@ -299,6 +307,7 @@ wrong.
 | Sensor never shows up | Move it closer, press **Scan now**, check its battery (CR2032). Close the Flower Care app on your phone: a connected phone stops the sensor from advertising |
 | "Not heard during the last scan" | Range or battery. Increase `SCAN_SECONDS` if it only happens sometimes |
 | "Heard … but it broadcast no new readings" | Firmware 2.x does not broadcast them: update the sensor. With 3.x, increase `SCAN_SECONDS` |
+| "Battery refresh failed" on the setup page | Readings are not affected. The collector tries again after `BATTERY_READ_HOURS`. "no characteristic 1a02" means that this sensor does not offer its battery level |
 | Every sensor "not heard" at once | Another program may be controlling the adapter directly. If it lasts: `sudo systemctl restart bluetooth` (this briefly interrupts other Bluetooth programs too) |
 | Readings for some values are missing | 3.x sensors broadcast each value separately. A longer `SCAN_SECONDS` collects more of them per cycle |
 | Collector shows "has not reported yet" on the setup page | `pm2 status`, `pm2 logs plant-collector` |
@@ -334,13 +343,14 @@ src/
     index.ts           scheduling, status, watchdog
     cycle.ts           one cycle: listen, then store
     scanner.ts         listening window, new vs. repeated broadcasts, recovery
+    battery.ts         battery/firmware read over a connection
     bluez.ts           BlueZ over D-Bus
   web/
     index.ts           routes, static files
     http.ts            tiny router on node:http
     alerter.ts         periodic alert evaluation
   lib/                 pure logic (unit tested)
-    miflora.ts         MiBeacon parsing
+    miflora.ts         MiBeacon and battery/firmware parsing
     firmware.ts        firmware detection and advice
     status.ts          range checks and plant status
     alerts.ts          alert de-duplication state machine
